@@ -16,11 +16,17 @@
  */
 package org.apache.tomcat.websocket;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
 import javax.websocket.ClientEndpointConfig;
 import javax.websocket.ContainerProvider;
 import javax.websocket.Session;
@@ -31,8 +37,11 @@ import org.junit.Test;
 
 import org.apache.catalina.Context;
 import org.apache.catalina.authenticator.AuthenticatorBase;
+import org.apache.catalina.connector.Request;
+import org.apache.catalina.connector.Response;
 import org.apache.catalina.servlets.DefaultServlet;
 import org.apache.catalina.startup.Tomcat;
+import org.apache.catalina.valves.ValveBase;
 import org.apache.tomcat.util.descriptor.web.LoginConfig;
 import org.apache.tomcat.util.descriptor.web.SecurityCollection;
 import org.apache.tomcat.util.descriptor.web.SecurityConstraint;
@@ -45,6 +54,7 @@ public class TestWebSocketFrameClient extends WebSocketBaseTest {
     private static final String PWD = "open sesame";
     private static final String ROLE = "role";
     private static final String URI_PROTECTED = "/foo";
+    private static final String URI_REDIRECT_TARGET = "/bar";
 
     @Test
     public void testConnectToServerEndpoint() throws Exception {
@@ -209,4 +219,147 @@ public class TestWebSocketFrameClient extends WebSocketBaseTest {
 
     }
 
+
+    /*
+     * The WebSocket client must not present the authentication header it generated for one server to the target of
+     * a redirect returned once authentication has succeeded.
+     */
+    @Test
+    public void testRedirectAfterAuthenticationDoesNotExposeCredentials() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // Protected context that redirects authenticated WebSocket requests
+        Context ctx = tomcat.addContext(URI_PROTECTED, null);
+        Tomcat.addServlet(ctx, "redirect", new RedirectServlet(URI_REDIRECT_TARGET + "/"));
+        ctx.addServletMappingDecoded("/", "redirect");
+        configureBasicAuthentication(tomcat, ctx);
+
+        // Unprotected redirect target that records any authentication header
+        Context ctxTarget = tomcat.addContext(URI_REDIRECT_TARGET, null);
+        ctxTarget.addApplicationListener(TesterEchoServer.Config.class.getName());
+        Tomcat.addServlet(ctxTarget, "default", new DefaultServlet());
+        ctxTarget.addServletMappingDecoded("/", "default");
+        AuthorizationHeaderRecordingValve recorder = new AuthorizationHeaderRecordingValve();
+        ctxTarget.getPipeline().addValve(recorder);
+
+        tomcat.start();
+
+        ClientEndpointConfig clientEndpointConfig = ClientEndpointConfig.Builder.create().build();
+        clientEndpointConfig.getUserProperties().put(Constants.WS_AUTHENTICATION_USER_NAME, USER);
+        clientEndpointConfig.getUserProperties().put(Constants.WS_AUTHENTICATION_PASSWORD, PWD);
+
+        echoTester(URI_PROTECTED + "/", clientEndpointConfig);
+
+        Assert.assertTrue("The redirect target was not reached", recorder.getRequestCount() > 0);
+        Assert.assertEquals("Authentication header presented to the redirect target", 0,
+                recorder.getAuthorizationHeaderCount());
+        Assert.assertNull(clientEndpointConfig.getUserProperties().get(Constants.AUTHORIZATION_HEADER_NAME));
+    }
+
+
+    /*
+     * Once a connection has been established, the authentication header generated for that connection must not be
+     * presented when the same configuration is used to connect to a different end point.
+     */
+    @Test
+    public void testAuthenticationHeaderNotReusedForNextConnection() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // Protected echo end point
+        Context ctx = tomcat.addContext(URI_PROTECTED, null);
+        ctx.addApplicationListener(TesterEchoServer.Config.class.getName());
+        Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        ctx.addServletMappingDecoded("/", "default");
+        configureBasicAuthentication(tomcat, ctx);
+
+        // Unprotected echo end point that records any authentication header
+        Context ctxOther = tomcat.addContext(URI_REDIRECT_TARGET, null);
+        ctxOther.addApplicationListener(TesterEchoServer.Config.class.getName());
+        Tomcat.addServlet(ctxOther, "default", new DefaultServlet());
+        ctxOther.addServletMappingDecoded("/", "default");
+        AuthorizationHeaderRecordingValve recorder = new AuthorizationHeaderRecordingValve();
+        ctxOther.getPipeline().addValve(recorder);
+
+        tomcat.start();
+
+        ClientEndpointConfig clientEndpointConfig = ClientEndpointConfig.Builder.create().build();
+        clientEndpointConfig.getUserProperties().put(Constants.WS_AUTHENTICATION_USER_NAME, USER);
+        clientEndpointConfig.getUserProperties().put(Constants.WS_AUTHENTICATION_PASSWORD, PWD);
+
+        echoTester(URI_PROTECTED + "/", clientEndpointConfig);
+        Assert.assertNull(clientEndpointConfig.getUserProperties().get(Constants.AUTHORIZATION_HEADER_NAME));
+
+        echoTester(URI_REDIRECT_TARGET + "/", clientEndpointConfig);
+
+        Assert.assertTrue("The second end point was not reached", recorder.getRequestCount() > 0);
+        Assert.assertEquals("Authentication header presented to the second end point", 0,
+                recorder.getAuthorizationHeaderCount());
+    }
+
+
+    private static void configureBasicAuthentication(Tomcat tomcat, Context ctx) {
+        SecurityCollection collection = new SecurityCollection();
+        collection.addPatternDecoded("/*");
+
+        tomcat.addUser(USER, PWD);
+        tomcat.addRole(USER, ROLE);
+
+        SecurityConstraint sc = new SecurityConstraint();
+        sc.addAuthRole(ROLE);
+        sc.addCollection(collection);
+        ctx.addConstraint(sc);
+
+        LoginConfig lc = new LoginConfig();
+        lc.setAuthMethod("BASIC");
+        ctx.setLoginConfig(lc);
+
+        AuthenticatorBase basicAuthenticator = new org.apache.catalina.authenticator.BasicAuthenticator();
+        ctx.getPipeline().addValve(basicAuthenticator);
+    }
+
+
+    private static class RedirectServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final String location;
+
+        RedirectServlet(String location) {
+            this.location = location;
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.sendRedirect(location);
+        }
+    }
+
+
+    private static class AuthorizationHeaderRecordingValve extends ValveBase {
+
+        private final AtomicInteger requestCount = new AtomicInteger();
+        private final AtomicInteger authorizationHeaderCount = new AtomicInteger();
+
+        AuthorizationHeaderRecordingValve() {
+            super(true);
+        }
+
+        @Override
+        public void invoke(Request request, Response response) throws IOException, ServletException {
+            requestCount.incrementAndGet();
+            if (request.getHeader(Constants.AUTHORIZATION_HEADER_NAME) != null) {
+                authorizationHeaderCount.incrementAndGet();
+            }
+            getNext().invoke(request, response);
+        }
+
+        int getRequestCount() {
+            return requestCount.get();
+        }
+
+        int getAuthorizationHeaderCount() {
+            return authorizationHeaderCount.get();
+        }
+    }
 }
